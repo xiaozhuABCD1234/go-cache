@@ -2,6 +2,7 @@ package cache
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -185,4 +186,148 @@ func TestMaxBytesZero(t *testing.T) {
 	if lru.Len() != 100 {
 		t.Fatalf("expected 100, got %d", lru.Len())
 	}
+}
+
+func TestConcurrentAddAndGet(t *testing.T) {
+	lru := NewLRU[string, testValue](0, nil)
+	var wg sync.WaitGroup
+	n := 100
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			key := fmt.Sprintf("key%d", i)
+			lru.Add(key, testValue(fmt.Sprintf("val%d", i)))
+			v, ok := lru.Get(key)
+			if !ok {
+				t.Errorf("key %s not found after add", key)
+				return
+			}
+			if v != testValue(fmt.Sprintf("val%d", i)) {
+				t.Errorf("key %s: expected val%d, got %s", key, i, v)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if lru.Len() != n {
+		t.Errorf("expected Len %d, got %d", n, lru.Len())
+	}
+}
+
+func TestConcurrentAddRemove(t *testing.T) {
+	lru := NewLRU[string, testValue](0, nil)
+	var wg sync.WaitGroup
+	n := 50
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			key := fmt.Sprintf("key%d", i)
+			lru.Add(key, testValue(fmt.Sprintf("val%d", i)))
+		}(i)
+	}
+	wg.Wait()
+
+	removed := make(map[string]bool)
+	var mu sync.Mutex
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			key := fmt.Sprintf("key%d", i)
+			ok := lru.Remove(key)
+			if ok {
+				mu.Lock()
+				removed[key] = true
+				mu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if len(removed) != n {
+		t.Errorf("expected %d removed keys, got %d", n, len(removed))
+	}
+	if lru.Len() != 0 {
+		t.Errorf("expected Len 0 after removing all, got %d", lru.Len())
+	}
+}
+
+func TestConcurrentMixedOperations(t *testing.T) {
+	lru := NewLRU[string, testValue](0, nil)
+	var wg sync.WaitGroup
+	n := 50
+
+	// Concurrently add, get, remove, and check Len
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			key := fmt.Sprintf("key%d", i)
+			lru.Add(key, testValue(fmt.Sprintf("val%d", i)))
+			lru.Get(key)
+			lru.Len()
+			lru.Remove(key)
+			lru.Len()
+		}(i)
+	}
+	wg.Wait()
+
+	if lru.Len() != 0 {
+		t.Errorf("expected Len 0 after operations, got %d", lru.Len())
+	}
+}
+
+func TestConcurrentEviction(t *testing.T) {
+	var mu sync.Mutex
+	evicted := make(map[string]testValue)
+	lru := NewLRU[string, testValue](50, func(key string, value testValue) {
+		mu.Lock()
+		evicted[key] = value
+		mu.Unlock()
+	})
+	var wg sync.WaitGroup
+	n := 100
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			key := fmt.Sprintf("key%d", i)
+			lru.Add(key, testValue("xxxxx"))
+		}(i)
+	}
+	wg.Wait()
+
+	// nBytes should not exceed maxBytes
+	if lru.Len() > 10 {
+		t.Errorf("expected at most 10 entries due to eviction, got %d", lru.Len())
+	}
+}
+
+func TestConcurrentClearAndAdd(t *testing.T) {
+	lru := NewLRU[string, testValue](0, nil)
+	var wg sync.WaitGroup
+
+	// One goroutine repeatedly clears
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			lru.Clear()
+		}
+	}()
+
+	// Other goroutines add and get concurrently
+	for j := 0; j < 20; j++ {
+		wg.Add(1)
+		go func(base int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				key := fmt.Sprintf("key%d-%d", base, i)
+				lru.Add(key, testValue(fmt.Sprintf("val%d", i)))
+				lru.Get(key)
+			}
+		}(j)
+	}
+	wg.Wait()
 }
